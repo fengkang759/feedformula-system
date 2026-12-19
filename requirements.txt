@@ -7,12 +7,11 @@ python-multipart>=0.0.9
 pandas>=2.2,<3.0
 numpy>=1.26,<2.1
 
-# --- 求解器 ---
-highspy==1.7.2          # 关键：getRanging / getDualRay / getBasis 的 API 在此版本稳定
-# pyomo                 # 当前代码未使用，可删
+# --- 求解器（对应 main.py 中的 import cplex）---
+cplex>=22.1.1.0,<23.0
 
 # --- Excel 导出 ---
 openpyxl>=3.1,<4.0
 
-# --- AI 调用 ---
-httpx>=0.27,<1.0        # ← 你原来漏掉的致命项
+# --- AI 调用（DeepSeek 流式接口）---
+httpx>=0.27,<1.0
