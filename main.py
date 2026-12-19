@@ -2,6 +2,14 @@
 # 部署：uvicorn maincple:app --host 0.0.0.0 --port $PORT
 # 保留 cple2 全部功能（CPLEX 求解/圆整/鲁棒/IIS/灵敏度）+ mainfkx 的 Web/AI/上传/导出
 # 新增：悲观鲁棒模式 Web 开关，使 can_produce（可投产）判定真正生效
+# 修改1：AI prompt 注入 RHS/变量边界允许变动区间（数学基不变范围）
+# 修改2：AI prompt 明示"圆整未严格通过项" + "可投产判定链"
+# 修改3：AI 回复 max_tokens 2000→4000 防断截
+# 修改4：SYSTEM_PROMPT 加入"贴边≠阻断、阻断看达标列"硬规则
+# 修改5：AI prompt 注入"求解边界(solver_lb/ub)"+"悲观富余"两列，诊断数值必须引用悲观富余
+# 修改6：SYSTEM_PROMPT 加入"降本放宽必须用对允许减少/增加列"硬规则
+# 修改7：SYSTEM_PROMPT 加入"降本路径禁止分组混排+4数字强制标注"硬规则
+# 修改8：降本路径由 JS 预计算严格降序 + 自动标 ⚠️ 会恶化阻断项；AI 只做逐字引用
 
 from fastapi import FastAPI, UploadFile, File, Response
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -2123,17 +2131,47 @@ VALID_RECIPE_RE = re.compile(r'^[\w\u4e00-\u9fa5\-]+$')
 DEFAULT_DEEPSEEK_KEY = ""
 DEEPSEEK_API_URL = os.environ.get("DEEPSEEK_API_URL", "https://api.deepseek.com/chat/completions")
 DEFAULT_DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
-DEFAULT_MAX_TOKENS = int(os.environ.get("DEEPSEEK_MAX_TOKENS", "2000"))
+# ← 修改3：max_tokens 默认 2000→4000，防 AI 回答截断
+DEFAULT_MAX_TOKENS = int(os.environ.get("DEEPSEEK_MAX_TOKENS", "4000"))
 
+# ← 修改4+6+7+8：SYSTEM_PROMPT_DETAIL 第4节改为"逐字引用系统已排序降本列表"
 SYSTEM_PROMPT_DETAIL = (
     "你是饲料配方与线性规划专家。请基于用户提供的背景数据给出结构化、可核验的详细分析。"
     "输出结构（用无序列表，不要用表格）：\n"
     "1) 结论：当前解在给定约束下是否已最优、总成本；\n"
     "2) 配方构成：主要原料及用量；\n"
     "3) 核心紧约束：哪些营养素/原料紧贴上下限，影子价格多少，放宽方向与允许幅度；\n"
-    "4) 降本路径：**必须严格按理论降本额从大到小排序**，不得颠倒；\n"
+        "4) 降本路径：**背景已给出『按理论降本额降序排好的降本路径』（本系统已预排序）**，"
+    "你必须**逐字引用**该列表的 1、2、3… 项，**禁止自行重排或调整顺序**；\n"
+    "   若需精简，可只引用前 5 项 + “…（其余略）”；\n"
+    "   **严禁**再单独输出「严格降序排序：…」或「校验（严格降序）：…」这类行；\n"
+    "   **严禁**把某降本项标注“可用于达标”——降本只降成本，与消除 ⚠️ 阻断项无关；"
+    "正确措辞只能用“不影响阻断项”或“会恶化阻断项”；\n"
+    "   对系统已标注 ⚠️ 会恶化阻断项的项，你必须原样保留该标注；\n"
     "5) 风险与建议。\n"
-    "要求：引用具体数值；严禁编造；若已最优，必须明确说明'现有约束下已最优'。"
+    "要求：引用具体数值；严禁编造；若已最优，必须明确说明'现有约束下已最优'。\n"
+    "【判定口径硬规则】\n"
+    " - 贴边(tight)≠阻断；贴边项只表示“严格通过但距边界<0.002”，仅提示，不导致不可投产。\n"
+    " - 阻断投产的唯一营养侧原因是 圆整验收 中 达标≠✅（即⚠️容差内 或 ❌）。\n"
+    " - 分析“如何达到投产标准”时，必须先用背景里 “圆整验收【未严格通过】项” 这条数据定位真正阻断项，"
+    "不得凭 tight_items 或影价推断阻断项。\n"
+    " - 若背景里 “圆整验收：全部✅严格通过”，才允许说“营养侧无阻断，仅贴边提示”。\n"
+    "【数值引用硬规则】\n"
+    " - 诊断“距边界还差多少”时，必须引用【悲观向下富余】或【悲观向上富余】列"
+    "（= 悲观实际 − 悲观要求，或悲观要求 − 悲观实际），"
+    "不得引用名义“向下富余(实际-有效下限)”或“向上富余(上限-实际)”——"
+    "后者未计入 ±3% 扰动与 0.6% solver 缓冲，会高估余量 100 倍以上。\n"
+    " - **诊断三项 ⚠️ 项时，必须显式写出 4 个数字（缺一不可）：**\n"
+    "   (a) 圆整实际值（13 表 G 列，无扰动）；\n"
+    "   (b) 悲观下限实际 / 悲观上限实际（13 表 H/I 列，×0.97 或 ×1.03）；\n"
+    "   (c) 悲观下限要求 / 悲观上限要求（13 表 E/F 列，solver 缩放边界）；\n"
+    "   (d) 悲观向下富余 / 悲观向上富余（13 表 M/N 列，= b − c）；\n"
+    "   **禁止把 (b) 说成“圆整实际”** —— 例如总磷：圆整实际 0.6756，"
+    "悲观上限实际 0.695868，两者相差 3%；把 0.6958 写成“圆整实际”属于典型错误。\n"
+    " - 计算“影价 × 允许变动量”的降本额时：\n"
+    "   · 放宽下限（降本方向）必须用【下限允许减少】列，不是【下限允许增加】；\n"
+    "   · 抬高上限（降本方向）必须用【上限允许增加】列，不是【上限允许减少】；\n"
+    "   · 用反列会得出错误数值，属于典型错误，务必逐项核对。\n"
 )
 SYSTEM_PROMPT_BRIEF = (
     "你是饲料配方专家。请只基于用户提供的背景数据直接回答，字数<150字。"
@@ -2391,6 +2429,8 @@ def _serialize_result(result, df_ing, df_req):
             "下限": _to_float(row["原始下限"]),
             "有效下限": _to_float(row["有效下限"]),
             "上限": _to_float(row["上限"]),
+            "求解下限": _to_float(row["求解下限(缩放后)"]),
+            "求解上限": _to_float(row["求解上限(缩放后)"]),
             "向下富余": _to_float(row["向下富余(实际-有效下限)"]),
             "向上富余": _to_float(row["向上富余(上限-实际)"]),
             "下界影子价格": _to_float(row["下界影子价格"]),
@@ -2407,6 +2447,12 @@ def _serialize_result(result, df_ing, df_req):
                 "实际值": _to_float(row["圆整后实际值"]),
                 "下限": _to_float(row["有效下限"]),
                 "上限": _to_float(row["上限"]),
+                "悲观下限要求": _to_float(row["悲观下限要求"]),
+                "悲观上限要求": _to_float(row["悲观上限要求"]),
+                "悲观下限实际": _to_float(row["悲观下限实际"]),
+                "悲观上限实际": _to_float(row["悲观上限实际"]),
+                "悲观向下富余": _to_float(row["悲观向下富余"]),
+                "悲观向上富余": _to_float(row["悲观向上富余"]),
                 "达标": row["达标"],
                 "贴边": row["贴边"],
                 "向下富余": _to_float(row["向下富余(实际-有效下限)"]),
@@ -2424,7 +2470,32 @@ def _serialize_result(result, df_ing, df_req):
                 "评价": row["评价"],
             })
 
-    # ← 修改 4：新增 pessimistic_mode 字段
+    constr_bound = []
+    if "7-约束边界灵敏度" in result["sheets"]:
+        for _, row in result["sheets"]["7-约束边界灵敏度"].iterrows():
+            constr_bound.append({
+                "营养素": row["营养素名称"],
+                "求解下限": _to_float(row["求解下限"]),
+                "求解上限": _to_float(row["求解上限"]),
+                "下限允许增加": _to_float_or_str(row["下限允许增加"]),
+                "下限允许减少": _to_float_or_str(row["下限允许减少"]),
+                "上限允许增加": _to_float_or_str(row["上限允许增加"]),
+                "上限允许减少": _to_float_or_str(row["上限允许减少"]),
+            })
+
+    var_bound = []
+    if "6-变量边界灵敏度" in result["sheets"]:
+        for _, row in result["sheets"]["6-变量边界灵敏度"].iterrows():
+            var_bound.append({
+                "原料名称": row["原料名称"],
+                "基状态": row["基状态"],
+                "递减成本": _to_float(row["递减成本"]),
+                "下限允许增加": _to_float_or_str(row["下限允许增加"]),
+                "下限允许减少": _to_float_or_str(row["下限允许减少"]),
+                "上限允许增加": _to_float_or_str(row["上限允许增加"]),
+                "上限允许减少": _to_float_or_str(row["上限允许减少"]),
+            })
+
     return {
         "status": "success",
         "pessimistic_mode": bool(result.get("pessimistic_mode", False)),
@@ -2444,6 +2515,8 @@ def _serialize_result(result, df_ing, df_req):
         "nutrients": nutrients,
         "round_verify": round_verify,
         "robustness": robustness,
+        "constr_bound": constr_bound,
+        "var_bound": var_bound,
     }
 
 
@@ -2533,7 +2606,6 @@ async def upload_csv(ing_file: UploadFile = File(...), nut_file: UploadFile = Fi
         return {"status": "error", "message": f"文件解析失败: {str(e)}"}
 
 
-# ← 修改 2：/api/solve 透传 pessimistic_mode
 @app.post("/api/solve")
 def solve_formula(req: SolveRequest):
     try:
@@ -2561,7 +2633,6 @@ async def ai_chat_stream(req: AIChatRequest):
     )
 
 
-# ← 修改 3：/api/export 透传 pessimistic_mode
 @app.post("/api/export")
 def export_excel(req: SolveRequest):
     try:
@@ -2615,7 +2686,8 @@ def export_excel(req: SolveRequest):
 
 
 # =====================================================================
-# 【HTML 前端 —— 修改 5/6/7/8 已应用】
+# 【HTML 前端 —— 修改 5/6/7/8/9/10/11/12/13 已应用】
+# 修改 13：generateCoreContext 用 JS 预计算降本路径（严格降序 + 自动标 ⚠️ 会恶化阻断项）
 # =====================================================================
 HTML_CONTENT = r"""
 <!DOCTYPE html>
@@ -2810,7 +2882,7 @@ HTML_CONTENT = r"""
         <div id="infeasibleMessage" class="msg-box mt-2"></div>
     </div>
 
-    <!-- ← 修改 5A：模式开关卡片 -->
+    <!-- ← 模式开关卡片 -->
     <div class="mode-switch-card">
         <label class="mode-switch-label">
             <input type="checkbox" id="pessimisticMode">
@@ -2870,15 +2942,44 @@ HTML_CONTENT = r"""
         let coreContextPrompt = "";
 
         const EXTREME_THRESHOLD = 100000;
+        // ← 修改6+7+8：与后端 SYSTEM_PROMPT_DETAIL 完全一致（第4节已改为"逐字引用系统已排序降本列表"）
         const AI_CHAT_SYSTEM_PROMPT_DETAIL =
             "你是饲料配方与线性规划专家。请基于用户提供的背景数据给出结构化、可核验的详细分析。" +
             "输出结构（无序列表，不要用表格）：\n" +
             "1) 结论：当前解在给定约束下是否已最优、总成本；\n" +
             "2) 配方构成：主要原料及用量；\n" +
             "3) 核心紧约束：哪些营养素/原料紧贴上下限，影子价格多少，放宽方向与允许幅度；\n" +
-            "4) 降本路径：**必须严格按理论降本额从大到小排序**；\n" +
+            "4) 降本路径：**背景已给出『已按降本额降序排好的降本路径』一节**，" +
+            "你必须**逐字引用**该列表的 1、2、3… 项，**禁止自行重排或调整顺序**；\n" +
+            "   若需精简，可只引用前 5 项 + “…（其余略）”；\n" +
+            "   **严禁**再单独输出「严格降序排序：…」或「校验（严格降序）：…」这类行；\n" +
+            "   **严禁**把某降本项标注“可用于达标”——降本只降成本，与消除 ⚠️ 阻断项无关；" +
+            "正确措辞只能用“不影响阻断项”或“会恶化阻断项”；\n" +
+            "   对系统已标注 ⚠️ 会恶化阻断项的项，你必须原样保留该标注；\n" +
             "5) 风险与建议。\n" +
-            "要求：引用具体数值；严禁编造；若已最优，必须明确说明'现有约束下已最优'。";
+            "要求：引用具体数值；严禁编造；若已最优，必须明确说明'现有约束下已最优'。\n" +
+            "【判定口径硬规则】\n" +
+            " - 贴边(tight)≠阻断；贴边项只表示“严格通过但距边界<0.002”，仅提示，不导致不可投产。\n" +
+            " - 阻断投产的唯一营养侧原因是 圆整验收 中 达标≠✅（即⚠️容差内 或 ❌）。\n" +
+            " - 分析“如何达到投产标准”时，必须先用背景里 “圆整验收【未严格通过】项” 这条数据定位真正阻断项，" +
+            "不得凭 tight_items 或影价推断阻断项。\n" +
+            " - 若背景里 “圆整验收：全部✅严格通过”，才允许说“营养侧无阻断，仅贴边提示”。\n" +
+            "【数值引用硬规则】\n" +
+            " - 诊断“距边界还差多少”时，必须引用【悲观向下富余】或【悲观向上富余】列" +
+            "（= 悲观实际 − 悲观要求，或悲观要求 − 悲观实际），" +
+            "不得引用名义“向下富余(实际-有效下限)”或“向上富余(上限-实际)”——" +
+            "后者未计入 ±3% 扰动与 0.6% solver 缓冲，会高估余量 100 倍以上。\n" +
+            " - **诊断三项 ⚠️ 项时，必须显式写出 4 个数字（缺一不可）：**\n" +
+            "   (a) 圆整实际值（13 表 G 列，无扰动）；\n" +
+            "   (b) 悲观下限实际 / 悲观上限实际（13 表 H/I 列，×0.97 或 ×1.03）；\n" +
+            "   (c) 悲观下限要求 / 悲观上限要求（13 表 E/F 列，solver 缩放边界）；\n" +
+            "   (d) 悲观向下富余 / 悲观向上富余（13 表 M/N 列，= b − c）；\n" +
+            "   **禁止把 (b) 说成“圆整实际”** —— 例如总磷：圆整实际 0.6756，" +
+            "悲观上限实际 0.695868，两者相差 3%；把 0.6958 写成“圆整实际”属于典型错误。\n" +
+            " - 计算“影价 × 允许变动量”的降本额时：\n" +
+            "   · 放宽下限（降本方向）必须用【下限允许减少】列，不是【下限允许增加】；\n" +
+            "   · 抬高上限（降本方向）必须用【上限允许增加】列，不是【上限允许减少】；\n" +
+            "   · 用反列会得出错误数值，属于典型错误，务必逐项核对。";
         const AI_CHAT_SYSTEM_PROMPT_BRIEF =
             "你是饲料配方专家。请只基于用户提供的背景数据直接回答，字数<150字。禁止用表格，只用无序列表。";
 
@@ -2904,6 +3005,12 @@ HTML_CONTENT = r"""
             if (n >= EXTREME_THRESHOLD) return '≈∞';
             if (n <= -EXTREME_THRESHOLD) return '-≈∞';
             return n;
+        }
+        function fmtAllow(v) {
+            if (v === null || v === undefined) return '-';
+            if (typeof v === 'string') return v;
+            if (!Number.isFinite(Number(v))) return String(v);
+            return Number(v).toFixed(4);
         }
         function basisClass(label) {
             if (!label || label === '-') return 'text-gray';
@@ -3043,7 +3150,6 @@ HTML_CONTENT = r"""
             `).join('');
         }
 
-        // ← 修改 6：buildPayload 带 pessimistic_mode
         function buildPayload() {
             return {
                 ingredients: ingredients.map(i => {
@@ -3103,7 +3209,6 @@ HTML_CONTENT = r"""
                     prodEl.innerText = data.can_produce ? '✅ 是' : '❌ 否';
                     prodEl.className = 'val ' + (data.can_produce ? 'text-green' : 'text-red');
 
-                    // ← 修改 7：显示当前模式
                     const modeEl = document.getElementById('displayMode');
                     if (data.pessimistic_mode) {
                         modeEl.innerText = '悲观鲁棒';
@@ -3190,14 +3295,16 @@ HTML_CONTENT = r"""
             }
         }
 
-        // ← 修改 8：generateCoreContext 提示模式
+        // ← 修改9+10+11+13：generateCoreContext 注入 RHS/变量允许变动区间 + 圆整未通过项 + 判定链
+        //      + solver边界 + 悲观富余 + JS 预计算降本路径（严格降序）
         function generateCoreContext(result) {
             if (!result || result.status !== "success") {
                 coreContextPrompt = `[背景] 状态: 模型不可行。IIS: ${result.iis || '无'}`;
                 return;
             }
             const nutLines = (result.nutrients || []).map(n =>
-                `${n['营养素']}(实际${n['实际值']},下限${n['下限']},有效下限${n['有效下限']},上限${n['上限']},` +
+                `${n['营养素']}(名义实际${n['实际值']},名义下限${n['下限']},有效下限${n['有效下限']},名义上限${n['上限']},` +
+                `求解下限${n['求解下限']},求解上限${n['求解上限']},` +
                 `下界影价${n['下界影子价格']},上界影价${n['上界影子价格']},基状态${n['名义基状态']})`
             ).join("；");
 
@@ -3206,6 +3313,20 @@ HTML_CONTENT = r"""
                 `价格${r['当前价格']},价区[${formatPrice(r['价格下限'])},${formatPrice(r['价格上限'])}],` +
                 `递减成本${r['递减成本']})`
             ).join("；");
+
+            const cbLines = (result.constr_bound || []).map(c =>
+                `${c['营养素']}(求解下限${c['求解下限']},求解上限${c['求解上限']},` +
+                `下限允许+${fmtAllow(c['下限允许增加'])}/-${fmtAllow(c['下限允许减少'])},` +
+                `上限允许+${fmtAllow(c['上限允许增加'])}/-${fmtAllow(c['上限允许减少'])})`
+            ).join("；");
+
+            const vbLines = (result.var_bound || [])
+                .filter(v => v['基状态'] !== '固定')
+                .map(v =>
+                    `${v['原料名称']}(基状态${v['基状态']},递减成本${v['递减成本']},` +
+                    `下限允许+${fmtAllow(v['下限允许增加'])}/-${fmtAllow(v['下限允许减少'])},` +
+                    `上限允许+${fmtAllow(v['上限允许增加'])}/-${fmtAllow(v['上限允许减少'])})`
+                ).join("；");
 
             let rbText = '';
             if (result.robustness && result.robustness.length > 0) {
@@ -3216,8 +3337,102 @@ HTML_CONTENT = r"""
 
             let tightText = '';
             if (result.tight_items && result.tight_items.length > 0) {
-                tightText = "\n贴边项: " + result.tight_items.join('、');
+                tightText = "\n贴边项（仅提示，不阻断）: " + result.tight_items.join('、');
             }
+
+            let roundFailText = '';
+            if (Array.isArray(result.round_verify) && result.round_verify.length > 0) {
+                const fails = result.round_verify.filter(r => r['达标'] !== '✅');
+                if (fails.length > 0) {
+                    roundFailText = "\n圆整验收【未严格通过】项（这是阻断投产的真原因；诊断“差多少”必须引用悲观富余，勿用名义富余）：" +
+                        fails.map(r =>
+                            `${r['营养素']}(达标=${r['达标']},圆整实际=${r['实际值']},` +
+                            `悲观下限实际=${fmtValue(r['悲观下限实际'],6)},悲观下限要求=${fmtValue(r['悲观下限要求'],6)},悲观向下富余=${fmtValue(r['悲观向下富余'],6)},` +
+                            `悲观上限实际=${fmtValue(r['悲观上限实际'],6)},悲观上限要求=${fmtValue(r['悲观上限要求'],6)},悲观向上富余=${fmtValue(r['悲观向上富余'],6)})`
+                        ).join('、');
+                } else {
+                    roundFailText = "\n圆整验收：全部✅严格通过";
+                }
+            }
+
+            // ← 修改13：JS 预计算降本路径 + 严格降序 + 自动标 ⚠️ 会恶化阻断项
+            const blockedNuts = new Set();
+            (result.round_verify || []).forEach(r => {
+                if (r['达标'] !== '✅') blockedNuts.add(r['营养素']);
+            });
+
+            const costSavingList = [];
+            // (a) 营养侧（约束边界）
+            (result.constr_bound || []).forEach(cb => {
+                const nut = cb['营养素'];
+                const nutInfo = (result.nutrients || []).find(n => n['营养素'] === nut);
+                if (!nutInfo) return;
+                const piLow = Number(nutInfo['下界影子价格']) || 0;
+                const piUp = Number(nutInfo['上界影子价格']) || 0;
+                const allowDecLow = parseFloat(cb['下限允许减少']);
+                const allowIncUp = parseFloat(cb['上限允许增加']);
+                if (piLow > 1e-6 && Number.isFinite(allowDecLow) && allowDecLow > 1e-6) {
+                    costSavingList.push({
+                        name: `${nut}下限`,
+                        nutName: nut,
+                        saving: piLow * allowDecLow,
+                        direction: '下调下限',
+                        note: `影价${piLow.toFixed(4)}×下限允许减少${allowDecLow.toFixed(4)}`,
+                    });
+                }
+                if (piUp < -1e-6 && Number.isFinite(allowIncUp) && allowIncUp > 1e-6) {
+                    costSavingList.push({
+                        name: `${nut}上限`,
+                        nutName: nut,
+                        saving: Math.abs(piUp) * allowIncUp,
+                        direction: '抬高上限',
+                        note: `影价${Math.abs(piUp).toFixed(4)}×上限允许增加${allowIncUp.toFixed(4)}`,
+                    });
+                }
+            });
+            // (b) 原料侧（变量边界）
+            (result.var_bound || []).forEach(vb => {
+                if (vb['基状态'] === '固定') return;
+                const rc = Number(vb['递减成本']) || 0;
+                const allowIncUp = parseFloat(vb['上限允许增加']);
+                const allowDecLow = parseFloat(vb['下限允许减少']);
+                if (rc < -1e-6 && Number.isFinite(allowIncUp) && allowIncUp > 1e-6) {
+                    costSavingList.push({
+                        name: `${vb['原料名称']}上界`,
+                        nutName: null,
+                        saving: Math.abs(rc) * allowIncUp,
+                        direction: '抬高上界',
+                        note: `递减成本${Math.abs(rc).toFixed(4)}×上限允许增加${allowIncUp.toFixed(4)}`,
+                    });
+                }
+                if (rc > 1e-6 && Number.isFinite(allowDecLow) && allowDecLow > 1e-6) {
+                    costSavingList.push({
+                        name: `${vb['原料名称']}下界`,
+                        nutName: null,
+                        saving: rc * allowDecLow,
+                        direction: '下调下界',
+                        note: `递减成本${rc.toFixed(4)}×下限允许减少${allowDecLow.toFixed(4)}`,
+                    });
+                }
+            });
+            // (c) 严格降序排序
+            costSavingList.sort((a, b) => b.saving - a.saving);
+            // (d) 拼成已排序字符串
+            const costSavingLines = costSavingList.length > 0
+                ? costSavingList.map((item, i) => {
+                    const blockedFlag = (item.nutName && blockedNuts.has(item.nutName))
+                        ? ' ⚠️ 会恶化阻断项（不可用于达标）'
+                        : '';
+                    return `${i + 1}. ${item.name}：${item.saving.toFixed(2)} 元/吨（${item.direction}；${item.note}）${blockedFlag}`;
+                }).join('\n')
+                : '（无降本项）';
+
+            const canProduceChain =
+                `可投产判定链（需同时满足下列 3 条）：\n` +
+                `  (1) 悲观鲁棒模式已勾选 = ${result.pessimistic_mode ? '✅ 是' : '❌ 否'}\n` +
+                `  (2) 圆整验收 = 全部"✅"严格通过 = ${result.round_verified_ok ? '✅ 是' : (result.round_verified_tol_ok ? '❌ 否（当前仅"容差内"，非严格）' : '❌ 否')}\n` +
+                `  (3) 鲁棒性最差达标率 ≥ 95% = ${(result.robustness_worst * 100).toFixed(0)}% ${result.robustness_worst >= 0.95 ? '✅ 是' : '❌ 否'}\n` +
+                `  当前综合判定 = ${result.can_produce ? '✅ 可投产' : '❌ 不可投产'}\n`;
 
             const modeText = result.pessimistic_mode
                 ? '悲观鲁棒模式（下限按 ±3% 扰动安全边际抬高、上限压低）'
@@ -3232,7 +3447,18 @@ HTML_CONTENT = r"""
                 `鲁棒性最差达标率: ${(result.robustness_worst * 100).toFixed(0)}%，` +
                 `可投产: ${result.can_produce ? '是' : '否'}。\n` +
                 `配方构成: ${ingLines}。\n` +
-                `营养指标: ${nutLines}。${rbText}${tightText}\n` +
+                `营养指标: ${nutLines}。${rbText}${tightText}${roundFailText}\n` +
+                `${canProduceChain}\n` +
+                `约束RHS允许变动区间（数学基不变范围，单位=营养素单位；∞ 表示该方向无界）：${cbLines}。\n` +
+                `变量边界允许变动区间（数学基不变范围，单位=原料用量%；∞ 表示该方向无界）：${vbLines}。\n` +
+                `【单位说明】影价单位 = 元/吨·营养素单位；递减成本单位 = 元/吨·原料用量%；` +
+                `理论降本额 ≈ 影价 × 允许放宽量，仅当放宽量在“允许变动区间”内时线性估算才成立，超出即需重解。\n` +
+                `【数值引用提示】诊断“距边界还差多少”时，必须引用 13 表的【悲观向下富余/悲观向上富余】两列，` +
+                `不要用名义 3 表的"向下富余/向上富余"（后两者未计 ±3% 扰动与 0.6% 缓冲）。\n` +
+                `【已按降本额降序排好的降本路径（务必逐字引用，禁止自行重排；共 ${costSavingList.length} 项）】：\n` +
+                `${costSavingLines}\n` +
+                `【降本路径引用规则】严禁再单独输出「严格降序排序：…」或「校验（严格降序）：…」；` +
+                `严禁把某降本项标注"可用于达标"；正确措辞只能用"不影响阻断项"或"会恶化阻断项"。\n` +
                 `请基于以上数据回答，引用具体数值，不要编造。`;
         }
 
@@ -3403,9 +3629,10 @@ HTML_CONTENT = r"""
                     { role: 'system', content: AI_CHAT_SYSTEM_PROMPT_DETAIL },
                     { role: 'user', content: coreContextPrompt + "\n\n[用户问题] " + msg }
                 ];
+                // ← 修改3B：max_tokens 2000→4000，防 AI 回答被截断
                 const res = await fetch('/api/ai-chat-stream', {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ messages, api_key: apiKey, max_tokens: 2000 })
+                    body: JSON.stringify({ messages, api_key: apiKey, max_tokens: 4000 })
                 });
                 if (!res.body) throw new Error("服务器未返回流式响应");
                 const reader = res.body.getReader();
